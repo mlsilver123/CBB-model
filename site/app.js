@@ -17,6 +17,7 @@ function filterGames(games, f) {
     if (f.conf && g.hc !== f.conf && g.ac !== f.conf) return false;
     if (f.flagged && !g.st && !g.tt) return false;
     if (f.tier && g.st !== f.tier && g.tt !== f.tier) return false;
+    if (f.rule && !rulesFor(g, f.rulesStart || "20261223").includes(f.rule)) return false;
     return true;
   });
 }
@@ -62,7 +63,43 @@ function unitsOverTime(games) {
   return { dates, series };
 }
 
-if (typeof module !== "undefined") module.exports = { filterGames, tierRecord, accuracy, unitsOverTime };
+// Candidate rules (decided Dec 22, 2026; tracked only on games from RULES_START on)
+const RULES = [
+  { id: "A", name: "Total LEAN", desc: "Every total pick with a 3-5 point edge vs Vegas", kind: "tr",
+    test: g => g.tt === "LEAN" },
+  { id: "B", name: "Spread MEDIUM", desc: "Every spread pick with a 4-6 point edge vs Vegas", kind: "sr",
+    test: g => g.st === "MEDIUM" },
+  { id: "C", name: "Spread underdog 2-6", desc: "Spread picks with a 2-6 point edge where the model takes the underdog", kind: "sr",
+    test: g => (g.st === "LEAN" || g.st === "MEDIUM") && g.vs != null &&
+               ((g.sp === g.home && g.vs > 0) || (g.sp === g.away && g.vs < 0)) },
+];
+const RULE_TARGET = 150;                         // picks before judging a rule
+function rulesFor(g, start) { return g.date >= start ? RULES.filter(r => r.test(g)).map(r => r.id) : []; }
+function ruleRecord(games, start) {
+  return RULES.map(r => {
+    const picks = games.filter(g => g.date >= start && r.test(g));
+    const done = picks.filter(g => g[r.kind]);
+    const w = done.filter(g => g[r.kind] === "W").length, l = done.filter(g => g[r.kind] === "L").length;
+    return { ...r, open: picks.length - done.length, w, l, p: done.length - w - l,
+             pct: w + l ? 100 * w / (w + l) : null, units: w * WIN + l * LOSS };
+  });
+}
+
+function weeklyAccuracy(games) {
+  // average spread miss per week, only games all three predicted
+  const f = games.filter(g => g.final && g.hp != null && g.ps != null && g.tvs != null);
+  const wk = d => { const t = new Date(iso(d) + "T12:00:00Z"); t.setUTCDate(t.getUTCDate() - ((t.getUTCDay() + 6) % 7)); return t.toISOString().slice(0, 10); };
+  const by = {};
+  for (const g of f) (by[wk(g.date)] ||= []).push(g);
+  return Object.keys(by).sort().map(w => {
+    const r = by[w], m = k => r.reduce((a, g) => a + Math.abs(g.hp - g.ap + g[k]), 0) / r.length;
+    const v = r.filter(g => g.vs != null);
+    return { week: w, n: r.length, model: m("ps"), torvik: m("tvs"),
+             vegas: v.length ? v.reduce((a, g) => a + Math.abs(g.hp - g.ap + g.vs), 0) / v.length : null };
+  });
+}
+
+if (typeof module !== "undefined") module.exports = { filterGames, tierRecord, accuracy, unitsOverTime, weeklyAccuracy, ruleRecord, rulesFor, RULES };
 
 // ---------- page ----------
 if (typeof document !== "undefined") (async function () {
@@ -70,11 +107,13 @@ if (typeof document !== "undefined") (async function () {
   const fmt = (x, sign) => x == null ? "" : (sign && x > 0 ? "+" : "") + x.toFixed(1);
   const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   const tierTag = t => t ? `<span class="tier ${t}">${t}</span>` : "";
-  let data, tab = "games", sortKey = null, sortDir = 1;
+  const ruleTags = g => rulesFor(g, START).map(r => `<span class="rule" title="Candidate rule ${r}">${r}</span>`).join("");
+  let data, tab = "games", sortKey = null, sortDir = 1, START = "20261223";
 
   try { data = await (await fetch("data.json", { cache: "no-store" })).json(); }
   catch (e) { $("updated").textContent = "Couldn't load data.json yet. It appears after the first morning run."; return; }
 
+  START = (data.model && data.model.rules_start) || START;
   $("updated").textContent = `Updated ${data.updated} · ${data.games.length} games this season`;
   const dates = data.games.map(g => iso(g.date)).sort();
   const last = dates[dates.length - 1], first = dates[0];
@@ -86,7 +125,7 @@ if (typeof document !== "undefined") (async function () {
 
   const filters = () => ({ from: $("from").value, to: $("to").value, status: $("status").value,
                            team: $("team").value, conf: $("conf").value, tier: $("tier").value,
-                           flagged: $("flagged").checked });
+                           flagged: $("flagged").checked, rule: $("rule").value, rulesStart: START });
 
   const phone = () => window.matchMedia("(max-width: 700px)").matches;
 
@@ -94,7 +133,7 @@ if (typeof document !== "undefined") (async function () {
     if (!rows.length) return '<div class="muted">No games match these filters.</div>';
     const cell = x => `<div>${x}</div>`;
     return `<div class="cards">${rows.map(g => `<div class="card">
-      <div class="top"><div class="teams">${esc(g.away)} ${g.n ? "vs" : "@"} ${esc(g.home)}</div>
+      <div class="top"><div class="teams">${esc(g.away)} ${g.n ? "vs" : "@"} ${esc(g.home)} ${ruleTags(g)}</div>
         <div class="meta">${iso(g.date).slice(5)}${g.n ? " · N" : ""}${g.final ? ` · Final ${g.ap}-${g.hp}` : ""}</div></div>
       ${g.st || g.tt ? `<div class="flags">
         ${g.st ? `<span>${tierTag(g.st)} ${esc(g.sp)} <b class="${g.sr || ""}">${g.sr || ""}</b></span>` : ""}
@@ -124,7 +163,7 @@ if (typeof document !== "undefined") (async function () {
     if (phone()) return `<div class="note">${rows.length} games · spreads from the home team's view (negative = home favored) · scores away-home</div>` + gameCards(rows);
     const body = rows.map(g => `<tr>
       <td class="l">${iso(g.date).slice(5)}</td>
-      <td class="l">${esc(g.away)} ${g.n ? "vs" : "@"} ${esc(g.home)}${g.n ? ' <span class="muted">(N)</span>' : ""}</td>
+      <td class="l">${esc(g.away)} ${g.n ? "vs" : "@"} ${esc(g.home)}${g.n ? ' <span class="muted">(N)</span>' : ""} ${ruleTags(g)}</td>
       <td>${g.ph == null ? "" : `${g.pa.toFixed(0)}-${g.ph.toFixed(0)}`}</td>
       <td class="grp">${fmt(g.tvs, 1)}</td><td>${fmt(g.vs, 1)}</td><td>${fmt(g.ps, 1)}</td>
       <td class="l">${tierTag(g.st)} ${esc(g.sp || "")}</td><td class="${g.sr || ""}">${g.sr || ""}</td>
@@ -169,7 +208,20 @@ if (typeof document !== "undefined") (async function () {
     const same = $("same") ? $("same").checked : true;
     const acc = accuracy(games, same).map(a => `<tr><td class="l">${a.label}</td><td>${a.n}</td>
       <td>${a.spread == null ? "" : a.spread.toFixed(2)}</td><td>${a.total == null ? "" : a.total.toFixed(2)}</td></tr>`).join("");
-    return `<h2>Record by edge tier vs Vegas</h2>
+    const rr = ruleRecord(filterGames(data.games, { ...f, from: "", to: "" }), START).map(r => {
+      const n = r.w + r.l, prog = Math.min(100, 100 * n / RULE_TARGET);
+      const verdict = n < RULE_TARGET ? `${n} of ${RULE_TARGET} picks` :
+        (r.pct > 52.4 ? '<span class="W">Above breakeven</span>' : '<span class="L">Below breakeven</span>');
+      return `<tr><td class="l wrapcell"><span class="rule">${r.id}</span> ${r.name}<span class="muted small">${r.desc}</span><span class="muted small show-sm">${verdict.replace(/<[^>]+>/g, "")}${r.open ? ` · ${r.open} pending` : ""}</span></td>
+        <td>${r.w}-${r.l}${r.p ? `-${r.p}` : ""}</td><td>${r.pct == null ? "" : r.pct.toFixed(1) + "%"}</td>
+        <td class="${r.units > 0 ? "W" : r.units < 0 ? "L" : ""}">${n ? fmt(r.units, 1) : ""}</td>
+        <td class="l hide-sm"><div class="bar"><i style="width:${prog}%"></i></div><div class="muted small">${verdict}${r.open ? ` · ${r.open} pending` : ""}</div></td></tr>`;
+    }).join("");
+    return `<h2>Candidate rules</h2>
+      <div class="note">Three rules locked in on Dec 22 and tracked only on games from ${iso(START).slice(5)} on, with no changes after the fact.
+        Each gets judged after ${RULE_TARGET} graded picks: above 52.4% means worth keeping. Uses the team and conference filters, all dates.</div>
+      <div class="wrap"><table style="max-width:720px"><thead><tr><th class="l">Rule</th><th>Record</th><th>Win %</th><th>Units</th><th class="l hide-sm">Progress</th></tr></thead><tbody>${rr}</tbody></table></div>
+      <h2>Record by edge tier vs Vegas</h2>
       <div class="note">Uses the date, team and conference filters. Breakeven at -110 is 52.4%. Units assume risking 1.1 to win 1.</div>
       <table style="max-width:520px"><thead><tr><th class="l">Bet</th><th class="l">Tier</th><th>Record</th><th>Win %</th><th>Units</th></tr></thead><tbody>${rec}</tbody></table>
       <h2>Units over time</h2>${chart(unitsOverTime(games))}
@@ -191,8 +243,83 @@ if (typeof document !== "undefined") (async function () {
         <td class="grp hide-sm">${fmt(r.tvo)}</td><td class="hide-sm">${fmt(r.tvd)}</td><td class="hide-sm">${fmt(r.tvt)}</td></tr>`).join("")}</tbody></table>`;
   }
 
+  function howTab() {
+    const m = data.model || {};
+    const acc = accuracy(data.games, true), wk = weeklyAccuracy(data.games);
+    const by = l => acc.find(a => a.label === l) || {};
+    const gap = by("Our model").spread != null && by("Torvik").spread != null ? by("Our model").spread - by("Torvik").spread : null;
+    const tiers = (t, u) => (t || []).map(([lo, n]) => `${n} ${lo}+ ${u}`).join(", ");
+    const wrows = wk.map(w => `<tr><td class="l">${w.week.slice(5)}</td><td>${w.n}</td><td>${w.model.toFixed(2)}</td>
+      <td>${w.torvik.toFixed(2)}</td><td class="${w.model < w.torvik ? "W" : "L"}">${(w.model - w.torvik > 0 ? "+" : "") + (w.model - w.torvik).toFixed(2)}</td>
+      <td>${w.vegas == null ? "" : w.vegas.toFixed(2)}</td></tr>`).join("");
+    return `<div class="how">
+      <h2>Where it stands</h2>
+      <div class="stat">
+        <div><span>Our spread miss</span><b>${by("Our model").spread?.toFixed(2) ?? "–"}</b></div>
+        <div><span>Torvik spread miss</span><b>${by("Torvik").spread?.toFixed(2) ?? "–"}</b></div>
+        <div><span>Gap (negative = we're better)</span><b class="${gap == null ? "" : gap < 0 ? "W" : "L"}">${gap == null ? "–" : (gap > 0 ? "+" : "") + gap.toFixed(2)}</b></div>
+        <div><span>Games compared</span><b>${by("Our model").n ?? 0}</b></div>
+      </div>
+      <div class="note">Average miss = how far the predicted margin was from the real margin, in points. Only games both models predicted are counted.</div>
+      ${wk.length ? `<h3>Week by week</h3>
+      <div class="wrap"><table style="max-width:560px"><thead><tr><th class="l">Week of</th><th>Games</th><th>Ours</th><th>Torvik</th><th>Gap</th><th>Vegas</th></tr></thead><tbody>${wrows}</tbody></table></div>
+      <div class="note">If the model is learning, the Gap column should shrink (move toward zero or below) as the season goes on.</div>` : ""}
+
+      <h2>1. Every team gets two numbers</h2>
+      <p><b>Offense</b>: how many more (or fewer) points the team scores than an average team would against the same opponent.
+      <b>Defense</b>: how many fewer points it allows. Both are in points per game, so higher is better for both.</p>
+      <p>Teams start the season from Barttorvik's ratings, converted to points per game. Teams Barttorvik doesn't rate (non-Division I schools)
+      start at ${m.non_d1 ?? -10} on both. Starting ratings count as if the team had already played ${m.seeded_games ?? 4} games, so one fluky early result can't erase them.</p>
+
+      <h2>2. Predicting a game</h2>
+      <div class="formula">Home score = league average + home offense − away defense + ${(m.home_court ?? 3) / 2} (home court)
+Away score = league average + away offense − home defense − ${(m.home_court ?? 3) / 2}
+Spread = −(home score − away score)      Total = home score + away score</div>
+      <p>League average is currently <b>${m.league_avg ?? "–"}</b> points per team. Home court is worth <b>${m.home_court ?? 3}</b> points in total (zero at neutral sites).
+      ${m.total_bias != null ? `Published totals then get a <b>${fmt(m.total_bias, 1)}</b> point correction, because through December the model's totals ran about a point high while Vegas's were almost exact (the correction isn't used when the ratings learn).` : ""}
+      Every morning the model predicts the day's games <i>before</i> tip-off and saves the prediction, so it can be graded honestly afterwards.</p>
+
+      <h2>3. Learning from results</h2>
+      <p>After each final, the model compares what each team scored with what it predicted, and moves the ratings part of the way toward what happened:</p>
+      <div class="formula">Home offense += step × (home points − predicted home points)
+Away defense −= step × (home points − predicted home points)
+(and the same for the other side of the game)</div>
+      <p>The <b>step</b> starts at ${m.k_start ?? 0.4} and shrinks as a team plays more games (step = ${m.k_start ?? 0.4} ÷ (1 + games ÷ ${m.k_decay ?? 8}), never below ${m.k_min ?? 0.1}).
+      Early in the season one game moves a team a lot; by February each game only nudges it. That's how the ratings get steadier as data comes in.</p>
+
+      <h2>4. Flags vs Vegas</h2>
+      <p>The model's spread and total are compared with the Vegas line saved that morning. The bigger the disagreement, the higher the tier:</p>
+      <ul><li>Spread: ${tiers(m.spread_tiers, "pts")}</li><li>Total: ${tiers(m.total_tiers, "pts")}</li></ul>
+      ${m.spread_max != null ? `<p>No flag is given above <b>${m.spread_max}</b> points on a spread or <b>${m.total_max}</b> on a total. At disagreements that large, the model was usually the one that was wrong: in STRONG spread games through December it missed the real margin by 12.3 points on average, against 9.3 for Vegas.</p>` : ""}
+      <p>The pick is whichever side the model likes more than Vegas does. The Performance tab tracks each tier against the 52.4% you need to break even at −110.
+      A tier only means something once it has a few hundred graded picks.</p>
+
+      <h2>5. Candidate rules</h2>
+      <p>An analysis of every graded pick through Dec 22 found Total LEAN and Spread MEDIUM picks winning well above the rest,
+      and found that the model loses consistently when it likes the favorite more than Vegas does. Those findings became three rules
+      (A, B and C, tagged on each game) that are tracked only on games from ${iso(m.rules_start || "20261223").slice(5)} on, so the test isn't graded on the same games that suggested it.
+      The Performance tab shows each rule's record and how close it is to the ${RULE_TARGET} picks needed to judge it.</p>
+
+      <h2>6. The Torvik benchmark</h2>
+      <p>Barttorvik's prediction is rebuilt from his published team ratings (adjusted offense, adjusted defense and tempo per 100 possessions),
+      with a ${((m.torvik_home ?? 0.014) * 100).toFixed(1)}% home edge. It's here as the bar to clear: if our model can't beat it on the same games, its flags shouldn't be trusted over his.</p>
+
+      <h2>Why Torvik is ahead, and the plan to catch up</h2>
+      <p>More games alone won't close the gap, because Torvik learns from the same games we do. His method is stronger in two ways:
+      he measures everything <b>per possession</b> (so a slow 60–55 game and a fast 85–80 game are compared fairly), and he
+      <b>recalculates every team from all games at once</b>, adjusting each result for opponent strength, instead of nudging two teams after each game.</p>
+      <ol>
+        <li><b>Blend:</b> predict with a weighted mix of our model and Torvik, and let the results choose the weight. A blend of two decent models usually beats either one.</li>
+        <li><b>Pace:</b> track possessions so the totals account for how fast each team plays.</li>
+        <li><b>Recency and margin limits:</b> weight recent games more, and cap blowouts so garbage time against weak opponents doesn't distort ratings.</li>
+        <li><b>Tune the settings above</b> (home court, step sizes, tier cutoffs) using the season's results, one change at a time, keeping only changes that lower the miss.</li>
+      </ol>
+      <div class="note">Settings shown on this page are read from the model each morning, so this tab stays accurate when they change.</div>
+    </div>`;
+  }
+
   function render() {
-    $("panel").innerHTML = tab === "games" ? gamesTab() : tab === "perf" ? perfTab() : teamsTab();
+    $("panel").innerHTML = tab === "games" ? gamesTab() : tab === "perf" ? perfTab() : tab === "how" ? howTab() : teamsTab();
     if ($("same")) $("same").onchange = render;
     document.querySelectorAll("th[data-k]").forEach(th => th.onclick = () => {
       sortDir = sortKey === th.dataset.k ? -sortDir : 1; sortKey = th.dataset.k; render();
