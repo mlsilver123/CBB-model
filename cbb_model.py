@@ -36,7 +36,10 @@ from datetime import date, timedelta
 
 # ----------------------------- settings ---------------------------------
 LEAGUE_AVG_PTS = 71.0        # starting average points per team per game
-HOME_COURT = 3.0             # our model: points of home advantage (0 at neutral sites)
+HOME_COURT = 4.0             # our model: points of home advantage (0 at neutral sites).
+                             # Raised from 3.0 on Dec 22: actual home margins ran ~1.3 pts above the model.
+TOTAL_BIAS = -1.0            # added to each predicted total (split between teams). The model
+                             # over-predicted totals by ~1.0 pt Nov-Dec; Vegas was within 0.4.
 TORVIK_HOME_EDGE = 0.014     # Torvik-style: home offense +1.4%, away offense -1.4%
 K_START, K_MIN = 0.40, 0.10  # learning rate: big early, shrinks as a team plays more
 K_DECAY_GAMES = 8
@@ -46,6 +49,12 @@ SEEDED_GAMES = 4             # a Torvik-seeded team starts as if it had played t
 # Edge tiers: |model - Vegas| in points, checked from biggest to smallest
 SPREAD_TIERS = [(6.0, "STRONG"), (4.0, "MEDIUM"), (2.0, "LEAN")]
 TOTAL_TIERS  = [(8.0, "STRONG"), (5.0, "MEDIUM"), (3.0, "LEAN")]
+# No flag above these: at very large disagreements the model was usually the one that was
+# wrong (STRONG spreads: model missed by 12.3 pts on average vs Vegas 9.3).
+SPREAD_MAX_FLAG = 8.0
+TOTAL_MAX_FLAG = 10.0
+# Candidate rules, tracked only on games from this date on (decided Dec 22, no changes after)
+RULES_START = "20261223"
 
 ESPN = ("https://site.api.espn.com/apis/site/v2/sports/basketball/"
         "mens-college-basketball/scoreboard?dates={d}&groups=50&limit=500")
@@ -362,13 +371,17 @@ def torvik_predict(con, home, away, neutral):
     return ph, pa
 
 # ----------------------------- the model --------------------------------
-def predict_game(con, home, away, neutral):
+def predict_game(con, home, away, neutral, adjusted=False):
+    """adjusted=True applies the bias fix, for the published prediction. Learning uses
+    the raw prediction so the ratings themselves aren't pushed around by the fix."""
     avg = league_avg(con)
     ho, hd, _ = team(con, home); ao, ad, _ = team(con, away)
     hca = 0 if neutral else HOME_COURT
-    return avg + ho - ad + hca / 2, avg + ao - hd - hca / 2
+    adj = TOTAL_BIAS / 2 if adjusted else 0
+    return avg + ho - ad + hca / 2 + adj, avg + ao - hd - hca / 2 + adj
 
-def tier(edge, tiers):
+def tier(edge, tiers, cap=None):
+    if cap is not None and abs(edge) > cap: return None
     for lo, label in tiers:
         if abs(edge) >= lo: return label
     return None
@@ -378,7 +391,7 @@ def predict_date(con, d):
                           WHERE date=? AND graded=0""", (d,)).fetchall()
     batch = []
     for gid, home, away, neu, vs, vt in rows:
-        ph, pa = predict_game(con, home, away, neu)
+        ph, pa = predict_game(con, home, away, neu, adjusted=True)
         ps, pt = -(ph - pa), ph + pa
         tv = torvik_predict(con, home, away, neu)
         th, ta = tv if tv else (None, None)
@@ -386,11 +399,11 @@ def predict_date(con, d):
         se = st = sp = te = tt = tp = None
         if vs is not None:
             se = vs - ps                       # >0: model likes home more than Vegas
-            st = tier(se, SPREAD_TIERS)
+            st = tier(se, SPREAD_TIERS, SPREAD_MAX_FLAG)
             sp = (home if se > 0 else away) if st else None
         if vt is not None:
             te = pt - vt
-            tt = tier(te, TOTAL_TIERS)
+            tt = tier(te, TOTAL_TIERS, TOTAL_MAX_FLAG)
             tp = ("OVER" if te > 0 else "UNDER") if tt else None
         batch.append((ph, pa, ps, pt, th, ta, ts, tt_, se, st, sp, te, tt, tp, gid))
     con.executemany("""UPDATE games SET pred_home=?,pred_away=?,pred_spread=?,pred_total=?,
@@ -503,7 +516,15 @@ def export_site(con, outdir="site"):
              for t, (o, d, n) in con.ratings.items()]
     os.makedirs(outdir, exist_ok=True)
     with open(os.path.join(outdir, "data.json"), "w") as f:
-        json.dump({"updated": date.today().isoformat(), "games": games, "teams": teams}, f,
+        model = {"league_avg": r1(league_avg(con)), "home_court": HOME_COURT,
+                 "k_start": K_START, "k_min": K_MIN, "k_decay": K_DECAY_GAMES,
+                 "seeded_games": SEEDED_GAMES, "non_d1": NON_D1_RATING,
+                 "torvik_home": TORVIK_HOME_EDGE,
+                 "spread_tiers": [[lo, t] for lo, t in SPREAD_TIERS],
+                 "total_tiers": [[lo, t] for lo, t in TOTAL_TIERS],
+                 "total_bias": TOTAL_BIAS, "spread_max": SPREAD_MAX_FLAG,
+                 "total_max": TOTAL_MAX_FLAG, "rules_start": RULES_START}
+        json.dump({"updated": date.today().isoformat(), "model": model, "games": games, "teams": teams}, f,
                   separators=(",", ":"))
     return len(games)
 
@@ -569,9 +590,13 @@ def main():
     elif cmd == "daily":
         today = date.today(); yday = today - timedelta(days=1)
         y, t = yday.strftime("%Y%m%d"), today.strftime("%Y%m%d")
-        fetch_espn(con, y); fetch_espn(con, t)  # ESPN first: it creates the team IDs
+        # Recheck the last 3 days, oldest first: catches games that weren't final yet
+        # at the last run (late West Coast/Hawaii tips) and any morning GitHub skipped
+        back = [(today - timedelta(days=i)).strftime("%Y%m%d") for i in (3, 2, 1)]
+        for d in back: fetch_espn(con, d)      # ESPN first: it creates the team IDs
+        fetch_espn(con, t)
         load_torvik(con)
-        grade_date(con, y)                     # finals in, ratings updated
+        for d in back: grade_date(con, d)      # finals in, ratings updated
         predict_date(con, t)                   # today's slate + lines + flags
         text = slate(con, t) + "\n\n" + report(con)
         if unmatched(con): text += "\n\n" + unmatched_text(con)
