@@ -79,9 +79,21 @@
     .panel { padding:12px; border-radius:0 0 10px 10px }
     .panel > table, .wrap { display:block; overflow-x:auto; -webkit-overflow-scrolling:touch }
     th { position:static }
-    .hide-sm { display:none }
+    .hide-sm { display:none } .show-sm, td.wrapcell .show-sm { display:block }
     svg text { font-size:13px }
   }
+  .how { max-width:760px } .how p { margin:6px 0 10px } .how ol, .how ul { padding-left:20px; margin:6px 0 10px }
+  .how li { margin:4px 0 } .how code { background:var(--bg); padding:1px 5px; border-radius:4px; font-size:13px }
+  .formula { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px;
+             font-family:ui-monospace, Menlo, monospace; font-size:13px; line-height:1.6; overflow-x:auto; white-space:pre }
+  .stat { display:flex; gap:10px; flex-wrap:wrap; margin:8px 0 14px }
+  .stat div { border:1px solid var(--line); border-radius:8px; padding:8px 12px; min-width:120px }
+  .stat b { display:block; font-size:20px } .stat span { color:var(--muted); font-size:12px }
+  @media (max-width: 700px) { .tabs button { font-size:12px; padding:10px 2px } }
+  .rule { display:inline-block; min-width:18px; padding:0 5px; margin-left:2px; border-radius:4px; font-size:11px; font-weight:700;
+          text-align:center; border:1px solid var(--accent); color:var(--accent); vertical-align:1px }
+  .show-sm { display:none } .small { font-size:11px } td.wrapcell { white-space:normal; min-width:150px } td.wrapcell .small { display:block; margin-top:2px } td.wrapcell .show-sm { display:none } .bar { width:120px; height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin-top:4px }
+  .bar i { display:block; height:100%; background:var(--accent) }
   .legend span::before { content:""; display:inline-block; width:12px; height:3px; margin-right:5px;
                          vertical-align:middle; background:var(--c) }
 </style>
@@ -100,6 +112,7 @@
   <label>Team <input type="search" id="team" placeholder="e.g. Duke"></label>
   <label>Conference <select id="conf"><option value="">All</option></select></label>
   <label>Tier <select id="tier"><option value="">Any</option><option>STRONG</option><option>MEDIUM</option><option>LEAN</option></select></label>
+  <label>Rule <select id="rule"><option value="">Any</option><option value="A">A · Total LEAN</option><option value="B">B · Spread MEDIUM</option><option value="C">C · Spread underdog 2-6</option></select></label>
   <label class="check"><input type="checkbox" id="flagged" checked> Flagged games only</label>
 </div>
 
@@ -107,6 +120,7 @@
   <button data-tab="games" class="on">Games</button>
   <button data-tab="perf">Performance</button>
   <button data-tab="teams">Team ratings</button>
+  <button data-tab="how">How it works</button>
 </nav>
 <main><div class="panel" id="panel"></div></main>
 
